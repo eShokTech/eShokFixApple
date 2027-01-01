@@ -70,6 +70,12 @@ jobs:
           info.write_text(t, encoding="utf-8")
           PY
           grep -q 'com.eshokfix.mobile' ios/Runner.xcodeproj/project.pbxproj
+          # flutter create may scaffold its sample test when the upstream app
+          # has no widget_test.dart. That sample references the nonexistent
+          # MyApp class and is unrelated to eShokFix's real test suite.
+          if [ -f test/widget_test.dart ] && grep -q 'MyApp' test/widget_test.dart; then
+            rm test/widget_test.dart
+          fi
 
       - name: Resolve Flutter dependencies
         run: flutter pub get
