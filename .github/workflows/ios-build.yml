@@ -1,0 +1,113 @@
+name: eShokFix Apple iOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: eshokfix-apple-ios
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout eShokFixApple
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Checkout latest Android source
+        uses: actions/checkout@v4
+        with:
+          repository: eShokTech/eShokFixMobile
+          ref: feature/toolchain-modernization
+          path: upstream
+          persist-credentials: false
+
+      - name: Sync complete Flutter application source
+        shell: bash
+        run: |
+          set -euo pipefail
+          rsync -a --delete --exclude='.git/' --exclude='.github/' upstream/ ./
+          test -f pubspec.yaml
+          grep -Eq '^version: 0\.1\.6\+126$' pubspec.yaml
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate iOS platform project
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter create --platforms=ios --org com.eshokfix --project-name eshokfix_mobile .
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ios/Runner.xcodeproj/project.pbxproj")
+          s = p.read_text(encoding="utf-8")
+          s = s.replace("com.eshokfix.eshokfixMobile", "com.eshokfix.mobile")
+          s = s.replace("com.eshokfix.eshokfix_mobile", "com.eshokfix.mobile")
+          p.write_text(s, encoding="utf-8")
+          info = Path("ios/Runner/Info.plist")
+          t = info.read_text(encoding="utf-8")
+          if "CFBundleDisplayName" not in t:
+              t = t.replace("<key>CFBundleName</key>", "<key>CFBundleDisplayName</key>\\n\\t<string>eShokFix</string>\\n\\t<key>CFBundleName</key>")
+          info.write_text(t, encoding="utf-8")
+          PY
+          grep -q 'com.eshokfix.mobile' ios/Runner.xcodeproj/project.pbxproj
+
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart source
+        run: flutter analyze --fatal-infos
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Build iOS Release without signing
+        env:
+          ESHOK_APP_MANAGER_URL: https://desktop-d9pcs95.tail34ef4c.ts.net
+        run: |
+          flutter build ios --release --no-codesign \
+            --build-name=0.1.6 \
+            --build-number=126 \
+            --dart-define=ESHOKFIX_VERSION=0.1.6 \
+            --dart-define=ESHOK_APP_MANAGER_URL="$ESHOK_APP_MANAGER_URL"
+
+      - name: Archive iOS application
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/ios/iphoneos/Runner.app eShokFix-iOS-0.1.6-build126-unsigned.zip
+
+      - name: Commit synchronized source and iOS project
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf upstream
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Prepare eShokFix iOS 0.1.6 build 126"
+            git push origin HEAD:main
+          else
+            echo "No source changes to commit."
+          fi
+
+      - name: Upload unsigned iOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eShokFix-iOS-0.1.6-build126-unsigned
+          path: eShokFix-iOS-0.1.6-build126-unsigned.zip
+          if-no-files-found: error
+          retention-days: 14
