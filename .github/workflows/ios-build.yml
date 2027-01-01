@@ -36,7 +36,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rsync -a --delete --exclude='.git/' --exclude='.github/' upstream/ ./
+          # Stage the checkout outside the workspace before using --delete.
+          # Otherwise rsync can delete its own upstream source while syncing.
+          staging="$RUNNER_TEMP/eshokfix-mobile-source"
+          mkdir -p "$staging"
+          rsync -a upstream/ "$staging/"
+          rsync -a --delete --exclude='.git/' --exclude='.github/' "$staging/" ./
           test -f pubspec.yaml
           grep -Eq '^version: 0\.1\.6\+126$' pubspec.yaml
 
