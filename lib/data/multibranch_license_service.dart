@@ -1,0 +1,1242 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart';
+import 'secure_storage.dart';
+
+import 'device_identity.dart';
+
+bool isAppManagerRevocationSignal({
+  int? statusCode,
+  String? code,
+  String? message,
+}) {
+  if (statusCode == 401 || statusCode == 403) return true;
+  final normalized = '${code ?? ''} ${message ?? ''}'.toUpperCase();
+  return normalized.contains('REVOK') ||
+      normalized.contains('REVOC') ||
+      normalized.contains('CADUC') ||
+      normalized.contains('EXPIRED') ||
+      normalized.contains('DEVICE_DISABLED') ||
+      normalized.contains('BRANCH_DISABLED') ||
+      normalized.contains('LICENSE_DISABLED') ||
+      normalized.contains('DEVICE_NOT_AUTHORIZED') ||
+      normalized.contains('AUTHORIZATION_TERMINATED');
+}
+
+bool isAppManagerLicenseExpirySignal({String? code, String? message}) {
+  final normalized = '${code ?? ''} ${message ?? ''}'.toUpperCase();
+  return normalized.contains('CADUC') || normalized.contains('EXPIRED');
+}
+
+class MultibranchLicenseException implements Exception {
+  const MultibranchLicenseException(this.message, {this.statusCode, this.code});
+
+  final String message;
+  final int? statusCode;
+  final String? code;
+
+  @override
+  String toString() => message;
+}
+
+class MultibranchLicenseState {
+  const MultibranchLicenseState({
+    required this.serverUrl,
+    required this.activationToken,
+    required this.deviceFingerprint,
+    required this.installationId,
+    required this.publicKeyDerB64,
+    required this.keyId,
+    required this.lease,
+    required this.checkIntervalDays,
+    required this.lastVerifiedAt,
+    this.remoteRevoked = false,
+    this.remoteLicenseExpired = false,
+    this.signatureValid = false,
+  });
+
+  final String serverUrl;
+  final String activationToken;
+  final String deviceFingerprint;
+  final String installationId;
+  final String publicKeyDerB64;
+  final String keyId;
+  final Map<String, dynamic> lease;
+  final int checkIntervalDays;
+  final DateTime lastVerifiedAt;
+  final bool remoteRevoked;
+  final bool remoteLicenseExpired;
+  final bool signatureValid;
+
+  Map<String, dynamic> get payload =>
+      Map<String, dynamic>.from(lease['payload'] as Map? ?? const {});
+  String get branchId => payload['branch_id']?.toString() ?? '';
+  String get branchCode => payload['branch_code']?.toString() ?? '';
+  String get branchName => payload['branch_name']?.toString() ?? 'Sucursal';
+  String get branchRole => payload['branch_role']?.toString() ?? 'secondary';
+  String get deviceRole => payload['device_role']?.toString() ?? 'member';
+  bool get isPrimaryDevice => deviceRole.toLowerCase() == 'primary';
+  String get deviceId => payload['device_id']?.toString() ?? '';
+  String get deviceCode => payload['device_code']?.toString() ?? '';
+  bool get deviceBound => deviceCode.isNotEmpty;
+  /// Permanent tenant identity. New leases always carry organization_id;
+  /// license_id remains a read-only fallback for legacy signed leases.
+  String get organizationId {
+    final permanentId = payload['organization_id']?.toString().trim() ?? '';
+    if (permanentId.isNotEmpty) return permanentId;
+    return payload['license_id']?.toString().trim() ?? '';
+  }
+
+  bool get hasPermanentOrganizationId =>
+      (payload['organization_id']?.toString().trim() ?? '').isNotEmpty;
+  int get branchLimit => (payload['branch_limit'] as num?)?.toInt() ?? 1;
+  int get devicesPerBranch =>
+      (payload['devices_per_branch'] as num?)?.toInt() ?? 1;
+  bool get supportsTechnicianRoster =>
+      syncAuthorized && devicesPerBranch > 1 && branchLimit <= 1 &&
+      payload['technicians_enabled'] != false;
+
+  DateTime? get expiresAt {
+    final value = payload['expires_at']?.toString();
+    return value == null ? null : DateTime.tryParse(value)?.toUtc();
+  }
+
+  /// The signed license expiration is distinct from the short-lived device
+  /// lease, which is renewed whenever App Manager is reachable.
+  DateTime? get licenseExpiresAt {
+    final value = payload['license_expires_at']?.toString();
+    return value == null || value.isEmpty
+        ? null
+        : DateTime.tryParse(value)?.toUtc();
+  }
+
+  bool get licenseExpired {
+    if (remoteLicenseExpired) return true;
+    final expiry = licenseExpiresAt;
+    return expiry != null && !expiry.isAfter(DateTime.now().toUtc());
+  }
+
+  bool get syncAuthorized {
+    final expiry = expiresAt;
+    return signatureValid &&
+        !remoteRevoked &&
+        !licenseExpired &&
+        expiry != null &&
+        expiry.isAfter(DateTime.now().toUtc());
+  }
+
+  Map<String, dynamic> toJson() => {
+        'serverUrl': serverUrl,
+        'activationToken': activationToken,
+        'deviceFingerprint': deviceFingerprint,
+        'installationId': installationId,
+        'publicKeyDerB64': publicKeyDerB64,
+        'keyId': keyId,
+        'lease': lease,
+        'checkIntervalDays': checkIntervalDays,
+        'lastVerifiedAt': lastVerifiedAt.toUtc().toIso8601String(),
+        'remoteRevoked': remoteRevoked,
+        'remoteLicenseExpired': remoteLicenseExpired,
+      };
+}
+
+class MultibranchLicenseService {
+  MultibranchLicenseService._();
+
+  static final MultibranchLicenseService shared =
+      MultibranchLicenseService._();
+
+  static final StreamController<MultibranchLicenseState> _revocationEvents =
+      StreamController<MultibranchLicenseState>.broadcast();
+
+  static Stream<MultibranchLicenseState> get revocationEvents =>
+      _revocationEvents.stream;
+
+  static const _storage = appSecureStorage;
+  static const String _stateKey = 'eshokfix.multibranch.license.v1';
+  static const String _installationIdKey =
+      'eshokfix.multibranch.installation_id.v1';
+  static const String _legacyDeviceRegistrationKey =
+      'eshokfix.device_registration.v1';
+  static const String _legacyFingerprintKey =
+      'eshokfix.multibranch.installation_fingerprint.v1';
+  static const String _serverUrlKey = 'eshokfix.multibranch.server_url.v1';
+  static const String _customerKeyKey = 'eshokfix.multibranch.customer_license_key.v1';
+  static const String _primaryBranchNameKey = 'eshokfix.multibranch.primary_branch_name.v1';
+  static const String _deviceLabelKey = 'eshokfix.multibranch.device_label.v1';
+  static const String _branchRoleKey = 'eshokfix.multibranch.branch_role.v1';
+  static const String _pendingRequestIdKey = 'eshokfix.multibranch.pending_request_id.v1';
+  static const String _pendingRequestSecretKey = 'eshokfix.multibranch.pending_request_secret.v1';
+  static const String _pendingRequestLicenseKey = 'eshokfix.multibranch.pending_request_license.v1';
+  static const String _pendingRequestInstallationKey = 'eshokfix.multibranch.pending_request_installation.v1';
+  static const String _pendingRequestServerKey = 'eshokfix.multibranch.pending_request_server.v1';
+  static const String appManagerUrl = String.fromEnvironment(
+    'ESHOK_APP_MANAGER_URL',
+    defaultValue: 'https://desktop-d9pcs95.tail34ef4c.ts.net',
+  );
+
+  final Ed25519 _ed25519 = Ed25519();
+
+  Future<String> savedServerUrl() async {
+    final saved = (await _storage.read(key: _serverUrlKey))?.trim();
+    if (saved != null && saved.isNotEmpty) return saved;
+    return appManagerUrl;
+  }
+
+  Future<String> saveServerUrl(String value) async {
+    final normalized = _normalizeBaseUrl(value);
+    await _storage.write(key: _serverUrlKey, value: normalized);
+    return normalized;
+  }
+
+  /// Changes the saved gateway for an active license without reactivating it.
+  /// The new endpoint must publish the exact same pinned Ed25519 authority key.
+  Future<MultibranchLicenseState> updateActiveServerUrl(String value) async {
+    final normalized = _normalizeBaseUrl(value);
+    final current = await restore();
+    if (current == null || !current.signatureValid) {
+      throw const MultibranchLicenseException(
+        'No hay una licencia empresarial activa para cambiar su conexión.',
+      );
+    }
+
+    final remoteKey = await _getPublicKey(normalized);
+    if (remoteKey['keyId'] != current.keyId ||
+        remoteKey['publicKeyDerB64'] != current.publicKeyDerB64) {
+      throw const MultibranchLicenseException(
+        'La URL no pertenece a la misma autoridad de App Manager. '
+        'No se cambió la conexión ni se modificó la licencia.',
+        code: 'APP_MANAGER_IDENTITY_MISMATCH',
+      );
+    }
+
+    final updated = MultibranchLicenseState(
+      serverUrl: normalized,
+      activationToken: current.activationToken,
+      deviceFingerprint: current.deviceFingerprint,
+      installationId: current.installationId,
+      publicKeyDerB64: current.publicKeyDerB64,
+      keyId: current.keyId,
+      lease: current.lease,
+      checkIntervalDays: current.checkIntervalDays,
+      lastVerifiedAt: current.lastVerifiedAt,
+      remoteRevoked: current.remoteRevoked,
+      remoteLicenseExpired: current.remoteLicenseExpired,
+      signatureValid: current.signatureValid,
+    );
+    await _storage.write(key: _serverUrlKey, value: normalized);
+    await _storage.write(key: _stateKey, value: jsonEncode(updated.toJson()));
+    return updated;
+  }
+
+  Future<String?> savedCustomerLicenseKey() =>
+      _storage.read(key: _customerKeyKey);
+
+  Future<void> clearSavedCustomerLicenseKey() =>
+      _storage.delete(key: _customerKeyKey);
+
+  Future<String> _installationId() async {
+    final existing = (await _storage.read(key: _installationIdKey))?.trim();
+    if (existing != null && existing.isNotEmpty && existing.length <= 128) {
+      return existing;
+    }
+    // Previous mobile builds used a random 64-character installation ID.
+    // Preserve that server identity during the ECDSA migration.
+    final legacy = (await _storage.read(key: _legacyFingerprintKey))?.trim();
+    if (legacy != null && RegExp(r'^[a-f0-9]{64}$').hasMatch(legacy)) {
+      await _storage.write(key: _installationIdKey, value: legacy);
+      return legacy;
+    }
+    final random = Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final id = '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
+        '${hex.substring(20)}';
+    await _storage.write(key: _installationIdKey, value: id);
+    return id;
+  }
+
+  static String deviceCodeForFingerprint(String fingerprint) {
+    final normalized = fingerprint.trim().toLowerCase();
+    if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(normalized)) {
+      throw const FormatException('La huella del dispositivo no es válida.');
+    }
+    final prefix = normalized.substring(0, 20).toUpperCase();
+    return 'EQ-${prefix.substring(0, 10)}-${prefix.substring(10, 20)}';
+  }
+
+  static bool matchesBoundDeviceCode(
+    String? deviceCode,
+    String expectedFingerprint,
+  ) {
+    final normalized = deviceCode?.trim().toUpperCase() ?? '';
+    if (normalized.isEmpty) return true;
+    try {
+      return normalized == deviceCodeForFingerprint(expectedFingerprint);
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// Returns the persistent Android Keystore identity used to derive the
+  /// public EQ identifier. No server-side pre-registration is required.
+  Future<DeviceIdentitySnapshot> currentDeviceIdentity() async {
+    // Remove the obsolete .017 pending-registration cache. The Android
+    // Keystore identity and installation ID remain untouched.
+    await _storage.delete(key: _legacyDeviceRegistrationKey);
+    return AndroidDeviceIdentity.getOrCreate();
+  }
+
+  Future<Map<String, Object?>> _deviceProof(
+    String baseUrl,
+    String installationId,
+    String purpose,
+  ) async {
+    final identity = await AndroidDeviceIdentity.getOrCreate();
+    final challenge = await _request(
+      baseUrl,
+      'POST',
+      '/device-identity/challenges',
+      body: {
+        'installation_id': installationId,
+        'device_public_key': identity.publicKey,
+        'purpose': purpose,
+      },
+    );
+    final document = challenge['signing_document'];
+    final challengeId = challenge['challenge_id']?.toString();
+    if (document is! Map || challengeId == null || challengeId.isEmpty) {
+      throw const MultibranchLicenseException(
+        'App Manager no devolvió un desafío de identidad válido.',
+        code: 'INVALID_DEVICE_CHALLENGE',
+      );
+    }
+    final signingDocument = document.map(
+      (key, value) => MapEntry(key.toString(), value),
+    );
+    final signature = await AndroidDeviceIdentity.signDocument(signingDocument);
+    return {
+      'device_public_key': identity.publicKey,
+      'device_challenge_id': challengeId,
+      'device_signature': signature,
+      'device_metadata': identity.metadata,
+    };
+  }
+
+  String _normalizeBaseUrl(String input) {
+    final uri = Uri.tryParse(input.trim());
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        (uri.path.isNotEmpty && uri.path != '/') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      throw const MultibranchLicenseException(
+        'Escribe una dirección HTTPS válida de eShok App Manager',
+      );
+    }
+    if (uri.scheme == 'http' && !_isPrivateHost(uri.host)) {
+      throw const MultibranchLicenseException(
+        'Fuera de la red local eShok App Manager debe usar HTTPS. '
+        'No envíes el serial ni credenciales mediante HTTP público.',
+      );
+    }
+    // App Manager's restricted mobile gateway is on 8788. Port 8787 is
+    // reserved for the desktop/admin API and must never be sent by mobile.
+    final gatewayUri = uri.scheme == 'http' && uri.port == 8787
+        ? uri.replace(port: 8788)
+        : uri;
+    return gatewayUri.replace(path: '', query: null, fragment: null).toString();
+  }
+
+  bool _isPrivateHost(String host) {
+    final normalized = host.toLowerCase();
+    if (normalized == 'localhost' ||
+        normalized == '::1' ||
+        normalized == '127.0.0.1' ||
+        normalized.endsWith('.local')) {
+      return true;
+    }
+    final address = InternetAddress.tryParse(host);
+    if (address == null || address.type != InternetAddressType.IPv4) {
+      return false;
+    }
+    final octets = address.address.split('.').map(int.parse).toList();
+    return octets[0] == 10 ||
+        (octets[0] == 192 && octets[1] == 168) ||
+        (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+        (octets[0] == 169 && octets[1] == 254);
+  }
+
+  Future<Map<String, dynamic>> _request(
+    String baseUrl,
+    String method,
+    String path, {
+    Map<String, Object?>? body,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final uri = Uri.parse('$baseUrl/api/v1$path');
+      final request =
+          await client.openUrl(method, uri).timeout(const Duration(seconds: 12));
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      if (body != null) {
+        request.headers.contentType = ContentType.json;
+        request.add(utf8.encode(jsonEncode(body)));
+      }
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      final raw = await response.transform(utf8.decoder).join();
+      Map<String, dynamic> decoded = {};
+      if (raw.trim().isNotEmpty) {
+        final value = jsonDecode(raw);
+        if (value is Map<String, dynamic>) decoded = value;
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final detail = decoded['detail'];
+        final detailMap = detail is Map ? detail : decoded;
+        final code = (detailMap['code'] ?? decoded['code'])?.toString();
+        final message = detail is Map
+            ? (detail['message'] ?? detail['detail'] ?? detail['message_es'] ?? detail['code'])?.toString()
+            : detail?.toString() ??
+                decoded['message']?.toString() ??
+                decoded['error']?.toString();
+        throw MultibranchLicenseException(
+          message ??
+              'eShok App Manager respondió HTTP ${response.statusCode}.',
+          statusCode: response.statusCode,
+          code: code,
+        );
+      }
+      return decoded;
+    } on MultibranchLicenseException {
+      rethrow;
+    } on SocketException {
+      throw const MultibranchLicenseException(
+        'No se pudo conectar a eShok App Manager. Comprueba Internet o la red privada.',
+      );
+    } on HttpException catch (error) {
+      throw MultibranchLicenseException('Error de conexión: ${error.message}');
+    } on FormatException {
+      throw const MultibranchLicenseException(
+        'eShok App Manager devolvió una respuesta inválida.',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<MultibranchLicenseState?> markCurrentLicenseRevoked({
+    String? reason,
+  }) async {
+    final current = await restore();
+    if (current == null) return null;
+    return _persistRevokedState(current, reason: reason);
+  }
+
+  Future<MultibranchLicenseState> _persistRevokedState(
+    MultibranchLicenseState current, {
+    String? reason,
+  }) async {
+    final expired = current.remoteLicenseExpired ||
+        isAppManagerLicenseExpirySignal(message: reason);
+    final revoked = MultibranchLicenseState(
+      serverUrl: current.serverUrl,
+      activationToken: current.activationToken,
+      deviceFingerprint: current.deviceFingerprint,
+      installationId: current.installationId,
+      publicKeyDerB64: current.publicKeyDerB64,
+      keyId: current.keyId,
+      lease: current.lease,
+      checkIntervalDays: current.checkIntervalDays,
+      lastVerifiedAt: current.lastVerifiedAt,
+      remoteRevoked: true,
+      remoteLicenseExpired: expired,
+      signatureValid: current.signatureValid,
+    );
+    // Notify active screens before clearing the retired authorization.
+    // Keep only the App Manager endpoint and stable installation identity so
+    // this installation can receive a completely new license without carrying
+    // forward the revoked token, old key, branch role, or pending invitations.
+    _revocationEvents.add(revoked);
+    await _storage.delete(key: _stateKey);
+    await _storage.delete(key: _customerKeyKey);
+    await _storage.delete(key: _primaryBranchNameKey);
+    await _storage.delete(key: _deviceLabelKey);
+    await _storage.delete(key: _branchRoleKey);
+    await _clearPendingAccessRequest();
+    return revoked;
+  }
+
+  Future<Map<String, dynamic>> _getPublicKey(String baseUrl) async {
+    final document = await _request(baseUrl, 'GET', '/licensing/public-key');
+    final encoded = document['public_key']?.toString();
+    final id = document['key_id']?.toString();
+    if (document['algorithm'] != 'Ed25519' || encoded == null || id == null) {
+      throw const MultibranchLicenseException(
+        'App Manager no publicó una clave Ed25519 válida.',
+      );
+    }
+    final raw = base64.decode(encoded);
+    if (raw.length != 32) {
+      throw const MultibranchLicenseException(
+        'La clave pública de App Manager no tiene 32 bytes.',
+      );
+    }
+    final calculatedId = sha256.convert(raw).toString().substring(0, 16);
+    if (calculatedId != id) {
+      throw const MultibranchLicenseException(
+        'La huella de la clave de App Manager no coincide.',
+      );
+    }
+    return {'publicKeyDerB64': encoded, 'keyId': id};
+  }
+
+  dynamic _sortedJsonValue(dynamic value) {
+    if (value is Map) {
+      final keys = value.keys.map((key) => key.toString()).toList()..sort();
+      return {
+        for (final key in keys) key: _sortedJsonValue(value[key]),
+      };
+    }
+    if (value is List) {
+      return value.map(_sortedJsonValue).toList();
+    }
+    return value;
+  }
+
+  Future<bool> verifyLease({
+    required Map<String, dynamic> lease,
+    required String publicKeyDerB64,
+    required String keyId,
+    required String expectedFingerprint,
+    required String? expectedInstallationId,
+    bool allowExpiredLease = false,
+  }) async {
+    try {
+      if (lease['algorithm'] != 'Ed25519' || lease['key_id'] != keyId) {
+        return false;
+      }
+      final payload = Map<String, dynamic>.from(lease['payload'] as Map);
+      if (payload['product'] != 'eshokfix' ||
+          payload['device_fingerprint'] != expectedFingerprint ||
+          (expectedInstallationId != null &&
+              payload['installation_id'] != expectedInstallationId) ||
+          payload['document_type'] != 'eshok_enterprise_device_lease') {
+        return false;
+      }
+      // A primary lease issued by current App Manager builds is bound to
+      // the EQ code derived from this exact Keystore fingerprint. Secondary
+      // branch leases retain the primary's EQ as organization metadata.
+      if (payload['branch_role'] == 'primary' &&
+          !matchesBoundDeviceCode(
+            payload['device_code']?.toString(),
+            expectedFingerprint,
+          )) {
+        return false;
+      }
+      final expiry = DateTime.tryParse(payload['expires_at']?.toString() ?? '');
+      if (expiry == null ||
+          (!allowExpiredLease && !expiry.isAfter(DateTime.now().toUtc()))) {
+        return false;
+      }
+
+      // App Manager publishes the 32-byte Ed25519 public key in raw Base64,
+      // not the DER envelope used by the retired licensing server.
+      final rawKey = base64.decode(publicKeyDerB64);
+      if (rawKey.length != 32) return false;
+      final calculatedId = sha256.convert(rawKey).toString().substring(0, 16);
+      if (calculatedId != keyId) return false;
+
+      final signatureText = lease['signature']?.toString();
+      if (signatureText == null || signatureText.isEmpty) return false;
+      final signatureBytes = base64Url.decode(base64Url.normalize(signatureText));
+      final publicKey = SimplePublicKey(rawKey, type: KeyPairType.ed25519);
+      final signature = Signature(signatureBytes, publicKey: publicKey);
+      final message = utf8.encode(jsonEncode(_sortedJsonValue(payload)));
+      return await _ed25519.verify(message, signature: signature);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<MultibranchLicenseState?> restore() async {
+    final raw = await _storage.read(key: _stateKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final value = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      final lease = Map<String, dynamic>.from(value['lease'] as Map);
+      final publicKeyDerB64 = value['publicKeyDerB64'].toString();
+      final keyId = value['keyId'].toString();
+      final fingerprint = value['deviceFingerprint'].toString();
+      final storedInstallationId = (value['installationId'] as String?)?.trim();
+      final isLegacyIdentity = storedInstallationId == null ||
+          storedInstallationId.isEmpty;
+      final installationId = (storedInstallationId?.isNotEmpty == true
+              ? storedInstallationId
+              : fingerprint) ??
+          await _installationId();
+      final identity = await AndroidDeviceIdentity.getOrCreate();
+      if (fingerprint != identity.fingerprint) {
+        if (isLegacyIdentity &&
+            RegExp(r'^[a-f0-9]{64}$').hasMatch(installationId)) {
+          try {
+            final baseUrl = _normalizeBaseUrl(value['serverUrl'].toString());
+            final activationToken = value['activationToken'].toString();
+            final serverKey = await _getPublicKey(baseUrl);
+            final proof = await _deviceProof(
+              baseUrl,
+              installationId,
+              'device_validation',
+            );
+            final migrated = await _request(
+              baseUrl,
+              'POST',
+              '/licenses/verify',
+              body: {
+                'activation_token': activationToken,
+                'installation_id': installationId,
+                ...proof,
+              },
+            );
+            final migratedLease = migrated['lease'];
+            if (migratedLease is Map) {
+              final newState = await _saveAndRestore(
+                serverUrl: baseUrl,
+                activationToken: activationToken,
+                fingerprint: identity.fingerprint,
+                installationId: installationId,
+                publicKey: serverKey,
+                lease: Map<String, dynamic>.from(migratedLease),
+                checkIntervalDays:
+                    (migrated['check_interval_days'] as num?)?.toInt() ?? 8,
+              );
+              await _storage.delete(key: _legacyFingerprintKey);
+              return newState;
+            }
+          } catch (_) {
+            // Keep trying the signed legacy lease below. An offline update must
+            // not hide local workshop data while App Manager is unreachable.
+          }
+          final legacyValid = await verifyLease(
+            lease: lease,
+            publicKeyDerB64: publicKeyDerB64,
+            keyId: keyId,
+            expectedFingerprint: fingerprint,
+            expectedInstallationId: null,
+            allowExpiredLease: true,
+          );
+          if (legacyValid) {
+            await _storage.write(
+              key: _installationIdKey,
+              value: installationId,
+            );
+            return MultibranchLicenseState(
+              serverUrl: value['serverUrl'].toString(),
+              activationToken: value['activationToken'].toString(),
+              deviceFingerprint: fingerprint,
+              installationId: installationId,
+              publicKeyDerB64: publicKeyDerB64,
+              keyId: keyId,
+              lease: lease,
+              checkIntervalDays:
+                  (value['checkIntervalDays'] as num?)?.toInt() ?? 8,
+              lastVerifiedAt: DateTime.tryParse(
+                    value['lastVerifiedAt']?.toString() ?? '',
+                  )?.toUtc() ??
+                  DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+              remoteRevoked: value['remoteRevoked'] == true,
+              remoteLicenseExpired: value['remoteLicenseExpired'] == true,
+              signatureValid: true,
+            );
+          }
+        }
+        await _storage.delete(key: _stateKey);
+        return null;
+      }
+      final signatureValid = await verifyLease(
+        lease: lease,
+        publicKeyDerB64: publicKeyDerB64,
+        keyId: keyId,
+        expectedFingerprint: fingerprint,
+        expectedInstallationId: installationId,
+        allowExpiredLease: true,
+      );
+      if (!signatureValid) {
+        // Do not retain tokens or server addresses issued by the retired
+        // licensing service, or any locally stored lease that fails verification.
+        await _storage.delete(key: _stateKey);
+        // The configured remote App Manager URL is independent from a lease.
+        // Preserve it so the user can recover activation or update the app.
+        // Keep the installation fingerprint and saved customer key for recovery.
+        return null;
+      }
+      return MultibranchLicenseState(
+        serverUrl: value['serverUrl'].toString(),
+        activationToken: value['activationToken'].toString(),
+        deviceFingerprint: fingerprint,
+        installationId: installationId,
+        publicKeyDerB64: publicKeyDerB64,
+        keyId: keyId,
+        lease: lease,
+        checkIntervalDays:
+            (value['checkIntervalDays'] as num?)?.toInt() ?? 8,
+        lastVerifiedAt: DateTime.tryParse(
+              value['lastVerifiedAt']?.toString() ?? '',
+            )?.toUtc() ??
+            DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+        remoteRevoked: value['remoteRevoked'] == true,
+        remoteLicenseExpired: value['remoteLicenseExpired'] == true,
+        signatureValid: signatureValid,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<MultibranchLicenseState> _saveAndRestore({
+    required String serverUrl,
+    required String activationToken,
+    required String fingerprint,
+    required String installationId,
+    required Map<String, dynamic> publicKey,
+    required Map<String, dynamic> lease,
+    required int checkIntervalDays,
+  }) async {
+    final keyDer = publicKey['publicKeyDerB64'].toString();
+    final keyId = publicKey['keyId'].toString();
+    final valid = await verifyLease(
+      lease: lease,
+      publicKeyDerB64: keyDer,
+      keyId: keyId,
+      expectedFingerprint: fingerprint,
+      expectedInstallationId: installationId,
+    );
+    if (!valid) {
+      throw const MultibranchLicenseException(
+        'La firma del lease no es válida. No se guardó la activación.',
+        code: 'INVALID_LEASE_SIGNATURE',
+      );
+    }
+    final state = MultibranchLicenseState(
+      serverUrl: serverUrl,
+      activationToken: activationToken,
+      deviceFingerprint: fingerprint,
+      installationId: installationId,
+      publicKeyDerB64: keyDer,
+      keyId: keyId,
+      lease: lease,
+      checkIntervalDays: checkIntervalDays,
+      lastVerifiedAt: DateTime.now().toUtc(),
+      signatureValid: true,
+    );
+    await _storage.write(key: _serverUrlKey, value: serverUrl);
+    await _storage.write(key: _installationIdKey, value: installationId);
+    await _storage.write(key: _stateKey, value: jsonEncode(state.toJson()));
+    await _storage.write(key: _branchRoleKey, value: state.branchRole);
+    await _storage.delete(key: _legacyFingerprintKey);
+    return state;
+  }
+
+  Future<MultibranchLicenseState> activatePrimary({
+    required String serverUrl,
+    required String serialNumber,
+    required String deviceLabel,
+    required String branchName,
+    required String approvalPin,
+    bool recoverExisting = false,
+  }) async {
+    if (recoverExisting) {
+      throw const MultibranchLicenseException(
+        'El cambio del dispositivo principal requiere autorización administrativa y pago confirmado.',
+        code: 'PRIMARY_DEVICE_RELEASE_REQUIRED',
+      );
+    }
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(approvalPin.trim())) {
+      throw const MultibranchLicenseException(
+        'Configura un PIN de aprobación de seis dígitos.',
+        code: 'APPROVAL_PIN_REQUIRED',
+      );
+    }
+    final baseUrl = _normalizeBaseUrl(serverUrl);
+    final serverKey = await _getPublicKey(baseUrl);
+    final installationId = await _installationId();
+    final identity = await AndroidDeviceIdentity.getOrCreate();
+    final proof = await _deviceProof(baseUrl, installationId, 'primary_activation');
+    final normalizedSerial = serialNumber.trim().toUpperCase();
+    final result = await _request(
+      baseUrl,
+      'POST',
+      '/licenses/activate-primary',
+      body: {
+        'product_code': 'eshokfix',
+        'license_key': normalizedSerial,
+        'installation_id': installationId,
+        'device_label': deviceLabel.trim(),
+        'branch_name': branchName.trim(),
+        'recover_existing': false,
+        'approval_pin': approvalPin.trim(),
+        ...proof,
+      },
+    );
+    final lease = Map<String, dynamic>.from(result['lease'] as Map);
+    final token = result['activation_token']?.toString();
+    if (token == null || token.length < 32) {
+      throw const MultibranchLicenseException(
+        'El servidor no devolvió un token de activación válido.',
+      );
+    }
+    final state = await _saveAndRestore(
+      serverUrl: baseUrl,
+      activationToken: token,
+      fingerprint: identity.fingerprint,
+      installationId: installationId,
+      publicKey: serverKey,
+      lease: lease,
+      checkIntervalDays:
+          (result['check_interval_days'] as num?)?.toInt() ?? 8,
+    );
+    await _storage.write(key: _customerKeyKey, value: normalizedSerial);
+    await _storage.write(key: _primaryBranchNameKey, value: branchName.trim());
+    await _storage.write(key: _deviceLabelKey, value: deviceLabel.trim());
+    await _storage.write(key: _branchRoleKey, value: 'primary');
+    return state;
+  }
+  Future<MultibranchLicenseState> recoverPrimary({String? licenseKey}) async {
+    throw const MultibranchLicenseException(
+      'No es posible liberar el dispositivo principal desde el teléfono. Solicita la liberación al administrador de App Manager con el pago correspondiente.',
+      code: 'PRIMARY_DEVICE_RELEASE_REQUIRED',
+    );
+  }
+
+  Future<void> _clearPendingAccessRequest() async {
+    await _storage.delete(key: _pendingRequestIdKey);
+    await _storage.delete(key: _pendingRequestSecretKey);
+    await _storage.delete(key: _pendingRequestLicenseKey);
+    await _storage.delete(key: _pendingRequestInstallationKey);
+    await _storage.delete(key: _pendingRequestServerKey);
+  }
+
+  Future<MultibranchLicenseState> requestSecondaryAccess({
+    required String serverUrl,
+    required String licenseKey,
+    required String deviceLabel,
+    required String branchName,
+    Duration pollInterval = const Duration(seconds: 3),
+    Duration requestTimeout = const Duration(minutes: 25),
+    void Function(String message)? onProgress,
+  }) async {
+    final baseUrl = _normalizeBaseUrl(serverUrl);
+    final serverKey = await _getPublicKey(baseUrl);
+    final installationId = await _installationId();
+    final identity = await AndroidDeviceIdentity.getOrCreate();
+    final normalizedLicenseKey = licenseKey.trim().toUpperCase();
+    var requestId = (await _storage.read(key: _pendingRequestIdKey))?.trim();
+    var requestSecret = (await _storage.read(key: _pendingRequestSecretKey))?.trim();
+    final pendingLicense = (await _storage.read(key: _pendingRequestLicenseKey))?.trim();
+    final pendingInstallation = (await _storage.read(key: _pendingRequestInstallationKey))?.trim();
+    final pendingServer = (await _storage.read(key: _pendingRequestServerKey))?.trim();
+    final canResume = requestId != null &&
+        requestId.isNotEmpty &&
+        requestSecret != null &&
+        requestSecret.length >= 32 &&
+        pendingLicense == normalizedLicenseKey &&
+        pendingInstallation == installationId &&
+        pendingServer == baseUrl;
+
+    if (!canResume) {
+      await _clearPendingAccessRequest();
+      final proof = await _deviceProof(baseUrl, installationId, 'access_request');
+      final request = await _request(
+        baseUrl,
+        'POST',
+        '/licenses/access-requests',
+        body: {
+          'product_code': 'eshokfix',
+          'license_key': normalizedLicenseKey,
+          'installation_id': installationId,
+          'device_label': deviceLabel.trim(),
+          'branch_name': branchName.trim(),
+          ...proof,
+        },
+      );
+      requestId = request['request_id']?.toString();
+      requestSecret = request['request_secret']?.toString();
+      if (requestId == null || requestId.isEmpty ||
+          requestSecret == null || requestSecret.length < 32) {
+        throw const MultibranchLicenseException(
+          'App Manager no devolvió los datos de seguimiento de la solicitud.',
+          code: 'INVALID_ACCESS_REQUEST_RESPONSE',
+        );
+      }
+      await _storage.write(key: _pendingRequestIdKey, value: requestId);
+      await _storage.write(key: _pendingRequestSecretKey, value: requestSecret);
+      await _storage.write(key: _pendingRequestLicenseKey, value: normalizedLicenseKey);
+      await _storage.write(key: _pendingRequestInstallationKey, value: installationId);
+      await _storage.write(key: _pendingRequestServerKey, value: baseUrl);
+    }
+    final resolvedRequestId = requestId;
+    final resolvedRequestSecret = requestSecret;
+    onProgress?.call(
+      'Solicitud enviada. El dispositivo principal debe aprobar este teléfono.',
+    );
+    final deadline = DateTime.now().add(requestTimeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(pollInterval);
+      final status = await _request(
+        baseUrl,
+        'POST',
+        '/licenses/access-requests/${Uri.encodeComponent(resolvedRequestId)}/status',
+        body: {'request_secret': resolvedRequestSecret},
+      );
+      final currentStatus = status['status']?.toString();
+      if (currentStatus == 'pending') {
+        onProgress?.call('Esperando aprobación del dispositivo principal…');
+        continue;
+      }
+      if (currentStatus == 'rejected' || currentStatus == 'expired') {
+        await _clearPendingAccessRequest();
+        throw MultibranchLicenseException(
+          currentStatus == 'rejected'
+              ? 'El administrador rechazó la solicitud de este dispositivo.'
+              : 'La solicitud de acceso venció. Vuelve a enviarla.',
+          code: currentStatus == 'rejected'
+              ? 'ACCESS_REQUEST_REJECTED'
+              : 'ACCESS_REQUEST_EXPIRED',
+        );
+      }
+      if (currentStatus != 'approved') {
+        throw const MultibranchLicenseException(
+          'App Manager devolvió un estado de solicitud desconocido.',
+          code: 'INVALID_ACCESS_REQUEST_STATUS',
+        );
+      }
+      final token = status['activation_token']?.toString();
+      final rawLease = status['lease'];
+      if (token == null || token.length < 32 || rawLease is! Map) {
+        throw const MultibranchLicenseException(
+          'La aprobación no incluyó un lease empresarial válido.',
+          code: 'INVALID_ACCESS_APPROVAL',
+        );
+      }
+      onProgress?.call('Acceso aprobado. Verificando firma y guardando el lease…');
+      final state = await _saveAndRestore(
+        serverUrl: baseUrl,
+        activationToken: token,
+        fingerprint: identity.fingerprint,
+        installationId: installationId,
+        publicKey: serverKey,
+        lease: Map<String, dynamic>.from(rawLease),
+        checkIntervalDays:
+            (status['check_interval_days'] as num?)?.toInt() ?? 8,
+      );
+      await _clearPendingAccessRequest();
+      await _storage.write(key: _customerKeyKey, value: normalizedLicenseKey);
+      await _storage.write(key: _deviceLabelKey, value: deviceLabel.trim());
+      await _storage.write(key: _branchRoleKey, value: state.branchRole);
+      return state;
+    }
+    throw const MultibranchLicenseException(
+      'La solicitud sigue pendiente. Abre eShokFix más tarde para consultar el acceso.',
+      code: 'ACCESS_REQUEST_PENDING',
+    );
+  }
+
+  Future<MultibranchLicenseState> configurePrimaryApprovalPin(
+    String approvalPin,
+  ) async {
+    final state = await restore();
+    if (state == null || !state.syncAuthorized || state.branchRole != 'primary') {
+      throw const MultibranchLicenseException(
+        'Solo el dispositivo principal con autorización vigente puede configurar el PIN.',
+        code: 'PRIMARY_DEVICE_REQUIRED',
+      );
+    }
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(approvalPin.trim())) {
+      throw const MultibranchLicenseException(
+        'El PIN de aprobación debe contener seis dígitos.',
+        code: 'INVALID_APPROVAL_PIN',
+      );
+    }
+    final licenseKey = (await savedCustomerLicenseKey())?.trim();
+    if (licenseKey == null || licenseKey.isEmpty) {
+      throw const MultibranchLicenseException(
+        'No se encontró la clave empresarial guardada para este dispositivo principal.',
+        code: 'LICENSE_KEY_REQUIRED',
+      );
+    }
+    final identity = await AndroidDeviceIdentity.getOrCreate();
+    final proof = await _deviceProof(
+      state.serverUrl,
+      state.installationId,
+      'primary_activation',
+    );
+    final response = await _request(
+      state.serverUrl,
+      'POST',
+      '/licenses/activate-primary',
+      body: {
+        'product_code': 'eshokfix',
+        'license_key': licenseKey,
+        'installation_id': state.installationId,
+        'device_label': (await _storage.read(key: _deviceLabelKey)) ??
+            state.payload['device_label']?.toString() ??
+            'Dispositivo principal',
+        'branch_name': state.branchName,
+        'recover_existing': false,
+        'approval_pin': approvalPin.trim(),
+        ...proof,
+      },
+    );
+    final token = response['activation_token']?.toString();
+    final rawLease = response['lease'];
+    if (token == null || token.length < 32 || rawLease is! Map) {
+      throw const MultibranchLicenseException(
+        'App Manager no devolvió una autorización principal válida al configurar el PIN.',
+        code: 'INVALID_PRIMARY_REAUTH_RESPONSE',
+      );
+    }
+    final publicKey = {
+      'publicKeyDerB64': response['public_key'] ?? state.publicKeyDerB64,
+      'keyId': response['key_id'] ?? state.keyId,
+    };
+    return _saveAndRestore(
+      serverUrl: state.serverUrl,
+      activationToken: token,
+      fingerprint: identity.fingerprint,
+      installationId: state.installationId,
+      publicKey: publicKey,
+      lease: Map<String, dynamic>.from(rawLease),
+      checkIntervalDays:
+          (response['check_interval_days'] as num?)?.toInt() ??
+              state.checkIntervalDays,
+    );
+  }
+
+  Future<Map<String, dynamic>> createInvitation({
+    required String branchName,
+    String? branchId,
+    int expiresHours = 24,
+  }) async {
+    throw const MultibranchLicenseException(
+      'Las sucursales solicitan acceso con la misma clave ESHK de la empresa. El dispositivo principal recibe y aprueba la solicitud desde eShokFix.',
+      code: 'ACCESS_REQUEST_APPROVAL_REQUIRED',
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> pendingAccessRequests() async {
+    final state = await restore();
+    if (state == null || !state.syncAuthorized || state.branchRole != 'primary') {
+      throw const MultibranchLicenseException(
+        'Solo el dispositivo principal con autorización vigente puede revisar solicitudes.',
+        code: 'PRIMARY_DEVICE_REQUIRED',
+      );
+    }
+    final response = await _request(
+      state.serverUrl,
+      'POST',
+      '/licenses/access-requests/pending',
+      body: {'activation_token': state.activationToken},
+    );
+    final requests = response['requests'];
+    if (requests is! List) {
+      throw const MultibranchLicenseException(
+        'App Manager devolvió una bandeja de solicitudes inválida.',
+      );
+    }
+    return requests
+        .whereType<Map>()
+        .map((item) => Map<String, dynamic>.from(item))
+        .toList(growable: false);
+  }
+
+  Future<void> approveAccessRequest(
+    String requestId,
+    String approvalPin, {
+    String? targetBranchId,
+  }) async {
+    final state = await restore();
+    if (state == null || !state.syncAuthorized || state.branchRole != 'primary') {
+      throw const MultibranchLicenseException(
+        'Solo el dispositivo principal puede aprobar equipos.',
+        code: 'PRIMARY_DEVICE_REQUIRED',
+      );
+    }
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(approvalPin.trim())) {
+      throw const MultibranchLicenseException(
+        'El PIN de aprobación debe tener seis dígitos.',
+        code: 'INVALID_APPROVAL_PIN',
+      );
+    }
+    await _request(
+      state.serverUrl,
+      'POST',
+      '/licenses/access-requests/${Uri.encodeComponent(requestId)}/approve',
+      body: {
+        'activation_token': state.activationToken,
+        'approval_pin': approvalPin.trim(),
+        'target_branch_id': targetBranchId,
+      },
+    );
+  }
+
+  Future<void> rejectAccessRequest(
+    String requestId,
+    String approvalPin,
+  ) async {
+    final state = await restore();
+    if (state == null || !state.syncAuthorized || state.branchRole != 'primary') {
+      throw const MultibranchLicenseException(
+        'Solo el dispositivo principal puede rechazar equipos.',
+        code: 'PRIMARY_DEVICE_REQUIRED',
+      );
+    }
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(approvalPin.trim())) {
+      throw const MultibranchLicenseException(
+        'El PIN de aprobación debe tener seis dígitos.',
+        code: 'INVALID_APPROVAL_PIN',
+      );
+    }
+    await _request(
+      state.serverUrl,
+      'POST',
+      '/licenses/access-requests/${Uri.encodeComponent(requestId)}/reject',
+      body: {
+        'activation_token': state.activationToken,
+        'approval_pin': approvalPin.trim(),
+      },
+    );
+  }
+
+  Stream<Map<String, dynamic>> watchPrimaryRequests() async* {
+    final state = await restore();
+    if (state == null || !state.syncAuthorized || state.branchRole != 'primary') {
+      throw const MultibranchLicenseException(
+        'Solo el dispositivo principal puede recibir solicitudes.',
+        code: 'PRIMARY_DEVICE_REQUIRED',
+      );
+    }
+    final base = Uri.parse(state.serverUrl);
+    final uri = base.replace(
+      scheme: base.scheme == 'https' ? 'wss' : 'ws',
+      path: '/api/v1/live/primary',
+      query: null,
+      fragment: null,
+    );
+    final socket = await WebSocket.connect(uri.toString());
+    try {
+      socket.add(jsonEncode({'activation_token': state.activationToken}));
+      await for (final message in socket) {
+        if (message is! String) continue;
+        final decoded = jsonDecode(message);
+        if (decoded is Map) {
+          yield decoded.map((key, value) => MapEntry(key.toString(), value));
+        }
+      }
+    } finally {
+      await socket.close();
+    }
+  }
+
+  Future<MultibranchLicenseState?> refreshIfDue({bool force = false}) async {
+    final state = await restore();
+    if (state == null || state.remoteRevoked) return state;
+    final due = DateTime.now().toUtc().difference(state.lastVerifiedAt) >=
+        Duration(days: state.checkIntervalDays);
+    if (!force && !due) return state;
+
+    try {
+      final proof = await _deviceProof(
+        state.serverUrl,
+        state.installationId,
+        'device_validation',
+      );
+      final result = await _request(
+        state.serverUrl,
+        'POST',
+        '/licenses/verify',
+        body: {
+          'activation_token': state.activationToken,
+          'installation_id': state.installationId,
+          ...proof,
+        },
+      );
+      final responseDetail = result['detail'];
+      final responseDetailMap =
+          responseDetail is Map ? responseDetail : const <String, Object?>{};
+      final responseCode = (result['code'] ?? responseDetailMap['code'])?.toString();
+      final responseStatus =
+          (result['status'] ?? responseDetailMap['status'])?.toString();
+      final responseMessage = result['message']?.toString() ??
+          result['reason']?.toString() ??
+          responseDetailMap['message']?.toString() ??
+          (responseDetail is String ? responseDetail : null);
+      final explicitRevocation = result['revoked'] == true ||
+          result['device_revoked'] == true ||
+          result['license_revoked'] == true ||
+          (result.containsKey('authorized') && result['authorized'] == false) ||
+          (result.containsKey('is_authorized') &&
+              result['is_authorized'] == false) ||
+          isAppManagerRevocationSignal(
+            code: responseCode,
+            message: '${responseStatus ?? ''} ${responseMessage ?? ''}',
+          );
+      if (explicitRevocation) {
+        throw MultibranchLicenseException(
+          responseMessage ?? 'App Manager informó que este dispositivo fue revocado.',
+          statusCode: 403,
+          code: responseCode ?? responseStatus ?? 'DEVICE_REVOKED',
+        );
+      }
+      final rawLease = result['lease'];
+      if (rawLease is! Map) {
+        throw const MultibranchLicenseException(
+          'App Manager no devolvió un lease válido durante la verificación.',
+          code: 'INVALID_VERIFY_RESPONSE',
+        );
+      }
+      final lease = Map<String, dynamic>.from(rawLease);
+      return await _saveAndRestore(
+        serverUrl: state.serverUrl,
+        activationToken: state.activationToken,
+        fingerprint: state.deviceFingerprint,
+        installationId: state.installationId,
+        publicKey: {
+          'publicKeyDerB64': result['public_key'] ?? state.publicKeyDerB64,
+          'keyId': result['key_id'] ?? state.keyId,
+        },
+        lease: lease,
+        checkIntervalDays:
+            (result['check_interval_days'] as num?)?.toInt() ??
+                state.checkIntervalDays,
+      );
+    } on MultibranchLicenseException catch (error) {
+      if (isAppManagerRevocationSignal(
+        statusCode: error.statusCode,
+        code: error.code,
+        message: error.message,
+      )) {
+        return await _persistRevokedState(
+          state,
+          reason: '${error.code ?? ''} ${error.message}',
+        );
+      }
+      if (force) rethrow;
+      return state;
+    } catch (_) {
+      // Offline-first: local work remains available when App Manager is offline.
+      if (force) rethrow;
+      return state;
+    }
+  }
+}

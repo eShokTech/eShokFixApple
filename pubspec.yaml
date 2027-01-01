@@ -1,0 +1,51 @@
+name: eshokfix_mobile
+description: eShokFix Mobile, reconstrucción móvil offline-first para operación de talleres.
+publish_to: "none"
+version: 0.1.6+126
+
+environment:
+  sdk: ">=3.12.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  crypto: ^3.0.7
+  camera: ^0.12.2
+  cryptography: ^2.9.0
+  flutter_secure_storage: ^10.3.4
+  file_picker: ^13.6.3
+  archive: ^4.7.1
+  xml: ^7.2.0
+  intl: ^0.20.2
+  local_auth: ^3.0.3
+  material_ui: ^1.14.0
+  mobile_scanner: ^7.5.1
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  sqflite: ^2.4.7
+  pdf: ^3.13.1
+  syncfusion_flutter_pdf: ^36.1.28
+  printing: ^5.15.1
+  print_bluetooth_thermal: ^1.2.5
+  esc_pos_utils_plus: ^2.0.4
+  image: ^4.0.17
+  permission_handler: ^12.0.1
+  share_plus: ^13.3.1
+  cross_file: ^0.3.4+2
+  url_launcher: ^6.3.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  sqflite_common_ffi: ^2.4.7
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/branding/1000003537.png
+    - android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+    - assets/branding/1798279786669.jpg
+    - assets/sounds/
+    - assets/data/daily_quotes.json

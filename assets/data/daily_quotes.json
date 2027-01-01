@@ -1,0 +1,242 @@
+[
+  {
+    "id": 1,
+    "text": "Hazlo o no lo hagas. Pero no lo intentes.",
+    "character": "Yoda",
+    "work": "Star Wars: The Empire Strikes Back",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 2,
+    "text": "Encuentro inquietante tu falta de fe.",
+    "character": "Darth Vader",
+    "work": "Star Wars",
+    "category": "Villanos",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 3,
+    "text": "Todos esos momentos se perderán en el tiempo, como lágrimas en la lluvia.",
+    "character": "Roy Batty",
+    "work": "Blade Runner",
+    "category": "Ciencia ficción",
+    "source_url": "https://es.wikipedia.org/wiki/Blade_Runner",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 4,
+    "text": "¿Por qué tan serio?",
+    "character": "The Joker",
+    "work": "The Dark Knight",
+    "category": "Villanos",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 5,
+    "text": "¡Hasta el infinito y más allá!",
+    "character": "Buzz Lightyear",
+    "work": "Toy Story",
+    "category": "Héroes",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 6,
+    "text": "Un gran poder conlleva una gran responsabilidad.",
+    "character": "Uncle Ben",
+    "work": "Spider-Man",
+    "category": "Cómics",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 7,
+    "text": "La resistencia es inútil.",
+    "character": "The Borg",
+    "work": "Star Trek: First Contact",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 8,
+    "text": "Vive mucho y prospera.",
+    "character": "Spock",
+    "work": "Star Trek",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 9,
+    "text": "Lo siento, Dave. Me temo que no puedo hacer eso.",
+    "character": "HAL 9000",
+    "work": "2001: A Space Odyssey",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 10,
+    "text": "Bienvenido al mundo real.",
+    "character": "Morpheus",
+    "work": "The Matrix",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 11,
+    "text": "Volveré.",
+    "character": "The Terminator",
+    "work": "The Terminator",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 12,
+    "text": "Que la Fuerza te acompañe.",
+    "character": "Han Solo",
+    "work": "Star Wars",
+    "category": "Ciencia ficción",
+    "source_url": "https://www.linefind.top/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 13,
+    "text": "¡Todos los días!",
+    "character": "Saitama",
+    "work": "One-Punch Man",
+    "category": "Anime",
+    "source_url": "https://ozzo.tv/quotes/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 14,
+    "text": "Solo yo puedo llamar estúpido a mi sueño.",
+    "character": "Roronoa Zoro",
+    "work": "One Piece",
+    "category": "Anime",
+    "source_url": "https://www.dekuswisdom.com/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 15,
+    "text": "No tengo enemigos.",
+    "character": "Thorfinn",
+    "work": "Vinland Saga",
+    "category": "Anime",
+    "source_url": "https://www.dekuswisdom.com/fake-anime-quotes",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 16,
+    "text": "¡Qué emoción!",
+    "character": "Anya Forger",
+    "work": "Spy x Family",
+    "category": "Anime",
+    "source_url": "https://ozzo.tv/quotes/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 17,
+    "text": "Se acerca el invierno.",
+    "character": "Ned Stark",
+    "work": "Game of Thrones",
+    "category": "Series",
+    "source_url": "https://parade.com/279744/parade/game-of-thrones-quotes/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 18,
+    "text": "Yo soy el que llama a la puerta.",
+    "character": "Walter White",
+    "work": "Breaking Bad",
+    "category": "Series",
+    "source_url": "https://www.studiobinder.com/blog/breaking-bad-quotes/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 19,
+    "text": "¡Bazinga!",
+    "character": "Sheldon Cooper",
+    "work": "The Big Bang Theory",
+    "category": "Series",
+    "source_url": "https://www.imdb.com/title/tt0898266/quotes?item=qt2545734",
+    "language": "Español",
+    "translation": "Expresión original"
+  },
+  {
+    "id": 20,
+    "text": "¿Cómo va eso?",
+    "character": "Joey Tribbiani",
+    "work": "Friends",
+    "category": "Series",
+    "source_url": "https://www.goodmorningamerica.com/culture/story/friends-turns-20-20-memorable-quotes-series-25631057",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 21,
+    "text": "¡Ese es mi camino ninja!",
+    "character": "Naruto Uzumaki",
+    "work": "Naruto",
+    "category": "Anime",
+    "source_url": "https://www.linearity.io/blog/anime-quotes/",
+    "language": "Español",
+    "translation": "Adaptación al español"
+  },
+  {
+    "id": 22,
+    "text": "El mundo no es perfecto, pero sigue intentando dar lo mejor.",
+    "character": "Roy Mustang",
+    "work": "Fullmetal Alchemist",
+    "category": "Anime",
+    "source_url": "https://www.superaficionados.com/mejores-frases-de-anime/",
+    "language": "Español",
+    "translation": "Adaptación al español"
+  },
+  {
+    "id": 23,
+    "text": "Aquí está mirándote, chico.",
+    "character": "Rick Blaine",
+    "work": "Casablanca",
+    "category": "Películas",
+    "source_url": "https://www.afi.com/afis-100-years-100-movie-quotes/",
+    "language": "Español",
+    "translation": "Traducción al español"
+  },
+  {
+    "id": 24,
+    "text": "El juego está en marcha. Resuélvelo.",
+    "character": "Sherlock Holmes",
+    "work": "Sherlock",
+    "category": "Series",
+    "source_url": "https://www.youtube.com/watch?v=nfer7NBhYz4",
+    "language": "Español",
+    "translation": "Traducción al español"
+  }
+]
