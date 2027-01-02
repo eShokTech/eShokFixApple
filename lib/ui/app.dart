@@ -499,7 +499,8 @@ class _EShokFixShellState extends State<EShokFixShell> with SingleTickerProvider
   }
 
   Future<void> _checkForNewVersionAfterLogin() async {
-    if (_updateCheckInProgress || _interfaceTourActive) return;
+    // iOS updates are delivered by App Store/TestFlight, never by the Android APK updater.
+    if (Platform.isIOS || _updateCheckInProgress || _interfaceTourActive) return;
     _updateCheckInProgress = true;
     try {
       final service = AppUpdateService();
