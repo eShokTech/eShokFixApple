@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Eshokfix Mobile</string>
+	<string>eShokFix</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -24,6 +24,16 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>eShokFix utiliza la cámara para escanear códigos y adjuntar evidencias a las órdenes.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>eShokFix permite seleccionar imágenes para evidencias y documentos de servicio.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>eShokFix se conecta a impresoras y a Printer Bridge dentro de la red local del establecimiento.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>eShokFix utiliza Bluetooth para conectar impresoras térmicas compatibles.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>eShokFix utiliza Face ID para proteger el acceso a funciones autorizadas.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
